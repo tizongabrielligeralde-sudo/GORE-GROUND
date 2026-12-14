@@ -16,12 +16,17 @@ public class HandTrackingMgr : MonoBehaviour
     public float ripPullSpeedThreshold = 3.2f;
     public float ripPullDistanceThreshold = 0.35f;
 
+    [Header("Weapon Recall (Force Pull)")]
+    public float recallRange = 8.0f;
+    public float recallPullSpeed = 14.0f;
+
     private Rigidbody heldBody;
     private FixedJoint grabJoint;
     private CharacterJoint grabbedLimbJoint;
     private DummyController grabbedDummy;
     private Vector3 grabStartAnchorWorld;
 
+    private Rigidbody recallingWeapon;
     private float updateInterval;
     private float timer;
     private Vector3 lastPosition;
@@ -53,6 +58,7 @@ public class HandTrackingMgr : MonoBehaviour
         lastPosition = handRoot.position;
 
         CheckLimbRip();
+        UpdateWeaponRecall();
 
         timer += Time.deltaTime;
         if (timer < updateInterval) return;
@@ -66,12 +72,57 @@ public class HandTrackingMgr : MonoBehaviour
         // Map your MediaPipe / OpenXR 21 hand landmarks to your rigged hand bones here
     }
 
-    // Call this from your pinch/fist gesture recognizer
+    // Call this from a controller button, palm-open gesture, or VR menu button to summon a weapon
+    public void RecallNearestWeapon()
+    {
+        if (heldBody != null) return;
+
+        Collider[] nearbyWeapons = Physics.OverlapSphere(handRoot.position, recallRange, weaponLayer);
+        float closestDist = float.MaxValue;
+        Rigidbody bestCandidate = null;
+
+        foreach (Collider col in nearbyWeapons)
+        {
+            if (col.attachedRigidbody == null) continue;
+            float dist = Vector3.Distance(handRoot.position, col.attachedRigidbody.position);
+            if (dist < closestDist)
+            {
+                closestDist = dist;
+                bestCandidate = col.attachedRigidbody;
+            }
+        }
+
+        recallingWeapon = bestCandidate;
+    }
+
+    private void UpdateWeaponRecall()
+    {
+        if (recallingWeapon == null || heldBody != null)
+        {
+            recallingWeapon = null;
+            return;
+        }
+
+        Vector3 toHand = handRoot.position - recallingWeapon.position;
+        float dist = toHand.magnitude;
+
+        if (dist <= grabRadius)
+        {
+            AttachBodyToHand(recallingWeapon, snapToHand: true);
+            recallingWeapon = null;
+            return;
+        }
+
+        recallingWeapon.useGravity = false;
+        recallingWeapon.velocity = toHand.normalized * recallPullSpeed;
+        recallingWeapon.angularVelocity = Vector3.Lerp(recallingWeapon.angularVelocity, Vector3.zero, Time.deltaTime * 8f);
+    }
+
     public void OnPinchStart()
     {
         if (heldBody != null) return;
 
-        // 1. Prioritize grabbing nearby weapons first
+        // 1. Prioritize grabbing nearby weapons (including severed limbs converted to weapons)
         Collider[] weaponHits = Physics.OverlapSphere(handRoot.position, grabRadius, weaponLayer);
         if (weaponHits.Length > 0 && weaponHits[0].attachedRigidbody != null)
         {
@@ -79,7 +130,7 @@ public class HandTrackingMgr : MonoBehaviour
             return;
         }
 
-        // 2. Otherwise check for grabbable dummy limbs (arms, legs, head)
+        // 2. Otherwise check for attached dummy limbs to grab and rip off
         Collider[] limbHits = Physics.OverlapSphere(handRoot.position, grabRadius, limbLayer);
         if (limbHits.Length > 0 && limbHits[0].attachedRigidbody != null)
         {
@@ -91,7 +142,6 @@ public class HandTrackingMgr : MonoBehaviour
             grabbedDummy = limbHits[0].GetComponentInParent<DummyController>();
             grabStartAnchorWorld = limbRb.worldCenterOfMass;
 
-            // Enable physics on this limb so you can tug it
             limbRb.isKinematic = false;
             limbRb.useGravity = true;
 
@@ -102,6 +152,8 @@ public class HandTrackingMgr : MonoBehaviour
     private void AttachBodyToHand(Rigidbody target, bool snapToHand)
     {
         heldBody = target;
+        heldBody.useGravity = true;
+
         if (snapToHand)
         {
             heldBody.transform.position = handRoot.position;
@@ -126,7 +178,6 @@ public class HandTrackingMgr : MonoBehaviour
 
             if (grabbedDummy != null)
             {
-                // DismemberLimb destroys the CharacterJoint, spawns blood, and triggers scream/damage
                 grabbedDummy.DismemberLimb(grabbedLimbJoint, ripPoint);
             }
             else
@@ -134,10 +185,39 @@ public class HandTrackingMgr : MonoBehaviour
                 Destroy(grabbedLimbJoint);
             }
 
-            // Keep holding the torn-off limb so the player can wave or throw it
+            // Turn the severed limb into a usable blunt weapon!
+            ConvertLimbToWeapon(heldBody.gameObject);
+
             grabbedLimbJoint = null;
             grabbedDummy = null;
         }
+    }
+
+    private void ConvertLimbToWeapon(GameObject limbObject)
+    {
+        // Put on weapon layer so it can be dropped, recalled, and re-grabbed as a club
+        int weaponLayerIndex = FirstLayerFromMask(weaponLayer);
+        if (weaponLayerIndex >= 0)
+            limbObject.layer = weaponLayerIndex;
+
+        WeaponPhysics limbWeapon = limbObject.GetComponent<WeaponPhysics>();
+        if (limbWeapon == null)
+            limbWeapon = limbObject.AddComponent<WeaponPhysics>();
+
+        limbWeapon.isSharp = false;
+        limbWeapon.damageMultiplier = 12f;
+        limbWeapon.ownerDummy = null;
+    }
+
+    private int FirstLayerFromMask(LayerMask mask)
+    {
+        int value = mask.value;
+        for (int i = 0; i < 32; i++)
+        {
+            if ((value & (1 << i)) != 0)
+                return i;
+        }
+        return -1;
     }
 
     public void OnPinchRelease()
@@ -147,7 +227,7 @@ public class HandTrackingMgr : MonoBehaviour
             Destroy(grabJoint);
             if (heldBody != null)
             {
-                heldBody.velocity = handVelocity * 1.2f; // Throw weapon or severed arm
+                heldBody.velocity = handVelocity * 1.25f;
                 heldBody = null;
             }
         }
@@ -156,7 +236,6 @@ public class HandTrackingMgr : MonoBehaviour
         grabbedDummy = null;
     }
 
-    // Bare-handed punching when not holding a weapon or limb
     void OnCollisionEnter(Collision collision)
     {
         if (heldBody != null) return;
