@@ -4,6 +4,11 @@ using System.Collections;
 
 public class DummyController : MonoBehaviour
 {
+    public enum GoreIntensity { Off, Low, Medium, High }
+
+    [Header("Gore & Intensity")]
+    public GoreIntensity goreIntensity = GoreIntensity.High;
+
     [Header("Respawn Setup")]
     public GameObject dummyPrefab;
     public Transform spawnPoint;
@@ -35,24 +40,34 @@ public class DummyController : MonoBehaviour
         }
     }
 
+    public void SetGoreIntensity(GoreIntensity intensity)
+    {
+        goreIntensity = intensity;
+    }
+
     public void TakeDamage(float damage, Vector3 hitPoint, Vector3 hitNormal, bool isSharpWeapon)
     {
         if (isDead) return;
 
         currentHealth -= damage;
 
-        // 1. Directional blood spray particle
-        if (bloodSplashPrefab != null)
+        // 1. Blood spray particle (scaled by gore intensity)
+        if (goreIntensity != GoreIntensity.Off && bloodSplashPrefab != null)
         {
             GameObject spray = Instantiate(bloodSplashPrefab, hitPoint, Quaternion.LookRotation(hitNormal));
+            float scale = goreIntensity == GoreIntensity.High ? 1.3f : (goreIntensity == GoreIntensity.Medium ? 1.0f : 0.6f);
+            spray.transform.localScale = Vector3.one * scale;
             Destroy(spray, 4f);
         }
 
-        // 2. Raycast downward/outward to place permanent blood splatter decal on floor/walls
-        SpawnBloodDecal(hitPoint, hitNormal);
+        // 2. Floor/wall blood decals (Medium and High only)
+        if (goreIntensity == GoreIntensity.Medium || goreIntensity == GoreIntensity.High)
+        {
+            SpawnBloodDecal(hitPoint, hitNormal);
+        }
 
-        // 3. Rupture torso and spill organs below 50% health on sharp hits
-        if (currentHealth <= maxHealth * 0.5f && !organsExposed && isSharpWeapon)
+        // 3. Rupture torso and spill organs below 50% health (High gore + sharp weapon)
+        if (goreIntensity == GoreIntensity.High && currentHealth <= maxHealth * 0.5f && !organsExposed && isSharpWeapon)
         {
             SpillOrgans();
         }
@@ -67,13 +82,19 @@ public class DummyController : MonoBehaviour
     {
         if (bloodDecalPrefab == null) return;
 
-        Vector3 splatterDir = (Vector3.down + Random.insideUnitSphere * 0.5f).normalized;
-        if (Physics.Raycast(origin, splatterDir, out RaycastHit hit, 3.0f))
+        int decalCount = goreIntensity == GoreIntensity.High ? 3 : 1;
+        float maxScale = goreIntensity == GoreIntensity.High ? 1.1f : 0.7f;
+
+        for (int i = 0; i < decalCount; i++)
         {
-            Quaternion decalRot = Quaternion.LookRotation(hit.normal) * Quaternion.Euler(0, 0, Random.Range(0f, 360f));
-            GameObject decal = Instantiate(bloodDecalPrefab, hit.point + hit.normal * 0.005f, decalRot);
-            decal.transform.localScale = Vector3.one * Random.Range(0.3f, 0.85f);
-            Destroy(decal, 25f); // Auto-cleanup to preserve mobile FPS
+            Vector3 splatterDir = (Vector3.down + Random.insideUnitSphere * 0.65f).normalized;
+            if (Physics.Raycast(origin, splatterDir, out RaycastHit hit, 3.5f))
+            {
+                Quaternion decalRot = Quaternion.LookRotation(hit.normal) * Quaternion.Euler(0, 0, Random.Range(0f, 360f));
+                GameObject decal = Instantiate(bloodDecalPrefab, hit.point + hit.normal * 0.005f, decalRot);
+                decal.transform.localScale = Vector3.one * Random.Range(0.3f, maxScale);
+                Destroy(decal, 25f);
+            }
         }
     }
 
@@ -99,14 +120,26 @@ public class DummyController : MonoBehaviour
     {
         if (limbJoint == null || isDead) return;
 
+        // Dismemberment allowed on Medium and High gore intensity
+        bool canDismember = goreIntensity == GoreIntensity.High || goreIntensity == GoreIntensity.Medium;
+        if (!canDismember)
+        {
+            TakeDamage(35f, cutPoint, Vector3.up, true);
+            return;
+        }
+
         if (bloodSplashPrefab != null)
         {
             GameObject spray = Instantiate(bloodSplashPrefab, cutPoint, Quaternion.identity);
             Destroy(spray, 4f);
         }
 
-        SpawnBloodDecal(cutPoint, Vector3.up);
-        Destroy(limbJoint); // Severs limb joint
+        if (goreIntensity == GoreIntensity.High)
+        {
+            SpawnBloodDecal(cutPoint, Vector3.up);
+        }
+
+        Destroy(limbJoint);
         TakeDamage(45f, cutPoint, Vector3.up, true);
     }
 
@@ -144,6 +177,7 @@ public class DummyController : MonoBehaviour
             DummyController newController = newDummy.GetComponent<DummyController>();
             if (newController != null)
             {
+                newController.goreIntensity = goreIntensity;
                 newController.dummyPrefab = dummyPrefab;
                 newController.spawnPoint = spawnPoint;
                 newController.respawnIndicatorText = respawnIndicatorText;
