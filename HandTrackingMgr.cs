@@ -3,7 +3,13 @@ using UnityEngine;
 public class HandTrackingMgr : MonoBehaviour
 {
     public enum TrackingQuality { Low_30Hz, Medium_60Hz, High_90Hz }
+    public enum CameraQualityMode { Low_Fast, High_Detailed }
+    public enum CameraFacing { Rear, Front }
+
+    [Header("Tracking & Camera Settings")]
     public TrackingQuality currentQuality = TrackingQuality.Medium_60Hz;
+    public CameraQualityMode cameraQuality = CameraQualityMode.High_Detailed;
+    public CameraFacing cameraFacing = CameraFacing.Rear;
 
     [Header("Hand References")]
     public Transform handRoot;
@@ -20,6 +26,12 @@ public class HandTrackingMgr : MonoBehaviour
     public float recallRange = 8.0f;
     public float recallPullSpeed = 14.0f;
 
+    private WebCamTexture activeWebCam;
+    private int requestedCamWidth = 1280;
+    private int requestedCamHeight = 720;
+    private int requestedCamFPS = 60;
+    private bool mirrorHorizontal = false;
+
     private Rigidbody heldBody;
     private FixedJoint grabJoint;
     private CharacterJoint grabbedLimbJoint;
@@ -35,6 +47,8 @@ public class HandTrackingMgr : MonoBehaviour
     void Start()
     {
         SetTrackingQuality(currentQuality);
+        ApplyCameraSettings(cameraQuality, cameraFacing);
+
         if (handRoot != null)
             lastPosition = handRoot.position;
     }
@@ -48,6 +62,82 @@ public class HandTrackingMgr : MonoBehaviour
             case TrackingQuality.Medium_60Hz: updateInterval = 1f / 60f; break;
             case TrackingQuality.High_90Hz: updateInterval = 1f / 90f; break;
         }
+    }
+
+    // Low = lower resolution (320x240) so tracking runs faster on weak cameras
+    // High = HD resolution (1280x720) for sharp finger tracking on good cameras
+    public void SetCameraQuality(CameraQualityMode mode)
+    {
+        ApplyCameraSettings(mode, cameraFacing);
+    }
+
+    // Rear = standard back camera facing outward (typical mobile VR headset)
+    // Front = selfie camera facing user (automatically mirrors X-axis landmarks)
+    public void SetCameraFacing(CameraFacing facing)
+    {
+        ApplyCameraSettings(cameraQuality, facing);
+    }
+
+    public void ApplyCameraSettings(CameraQualityMode mode, CameraFacing facing)
+    {
+        cameraQuality = mode;
+        cameraFacing = facing;
+
+        if (cameraQuality == CameraQualityMode.Low_Fast)
+        {
+            requestedCamWidth = 320;
+            requestedCamHeight = 240;
+            requestedCamFPS = 60; // Lower pixel count lets weaker phones process frames faster
+        }
+        else
+        {
+            requestedCamWidth = 1280;
+            requestedCamHeight = 720;
+            requestedCamFPS = 60;
+        }
+
+        mirrorHorizontal = (cameraFacing == CameraFacing.Front);
+        RestartTrackingCamera();
+    }
+
+    private void RestartTrackingCamera()
+    {
+        if (activeWebCam != null && activeWebCam.isPlaying)
+        {
+            activeWebCam.Stop();
+        }
+
+        WebCamDevice[] devices = WebCamTexture.devices;
+        if (devices == null || devices.Length == 0) return;
+
+        string chosenDeviceName = devices[0].name;
+        bool wantFrontFacing = (cameraFacing == CameraFacing.Front);
+
+        for (int i = 0; i < devices.Length; i++)
+        {
+            if (devices[i].isFrontFacing == wantFrontFacing)
+            {
+                chosenDeviceName = devices[i].name;
+                break;
+            }
+        }
+
+        activeWebCam = new WebCamTexture(chosenDeviceName, requestedCamWidth, requestedCamHeight, requestedCamFPS);
+        activeWebCam.Play();
+    }
+
+    // Helper for MediaPipe / vision landmark conversion: flips X when using Front camera
+    public Vector3 ConvertNormalizedLandmarkToLocal(Vector3 normalizedLandmark)
+    {
+        float x = mirrorHorizontal ? (1f - normalizedLandmark.x) : normalizedLandmark.x;
+        float y = 1f - normalizedLandmark.y;
+        float z = normalizedLandmark.z;
+        return new Vector3((x - 0.5f) * 0.8f, (y - 0.5f) * 0.6f, 0.45f - z * 0.5f);
+    }
+
+    public Texture GetCameraFeedTexture()
+    {
+        return activeWebCam;
     }
 
     void Update()
@@ -69,10 +159,10 @@ public class HandTrackingMgr : MonoBehaviour
 
     void UpdateHandSkeleton()
     {
-        // Map your MediaPipe / OpenXR 21 hand landmarks to your rigged hand bones here
+        // Feed activeWebCam into MediaPipe / OpenXR hand landmark detector
+        // Use ConvertNormalizedLandmarkToLocal(landmark) so Front/Rear mirroring is applied automatically
     }
 
-    // Call this from a controller button, palm-open gesture, or VR menu button to summon a weapon
     public void RecallNearestWeapon()
     {
         if (heldBody != null) return;
@@ -122,7 +212,6 @@ public class HandTrackingMgr : MonoBehaviour
     {
         if (heldBody != null) return;
 
-        // 1. Prioritize grabbing nearby weapons (including severed limbs converted to weapons)
         Collider[] weaponHits = Physics.OverlapSphere(handRoot.position, grabRadius, weaponLayer);
         if (weaponHits.Length > 0 && weaponHits[0].attachedRigidbody != null)
         {
@@ -130,7 +219,6 @@ public class HandTrackingMgr : MonoBehaviour
             return;
         }
 
-        // 2. Otherwise check for attached dummy limbs to grab and rip off
         Collider[] limbHits = Physics.OverlapSphere(handRoot.position, grabRadius, limbLayer);
         if (limbHits.Length > 0 && limbHits[0].attachedRigidbody != null)
         {
@@ -185,7 +273,6 @@ public class HandTrackingMgr : MonoBehaviour
                 Destroy(grabbedLimbJoint);
             }
 
-            // Turn the severed limb into a usable blunt weapon!
             ConvertLimbToWeapon(heldBody.gameObject);
 
             grabbedLimbJoint = null;
@@ -195,7 +282,6 @@ public class HandTrackingMgr : MonoBehaviour
 
     private void ConvertLimbToWeapon(GameObject limbObject)
     {
-        // Put on weapon layer so it can be dropped, recalled, and re-grabbed as a club
         int weaponLayerIndex = FirstLayerFromMask(weaponLayer);
         if (weaponLayerIndex >= 0)
             limbObject.layer = weaponLayerIndex;
@@ -250,5 +336,11 @@ public class HandTrackingMgr : MonoBehaviour
                 dummy.TakeDamage(punchSpeed * punchDamageMultiplier, contact.point, contact.normal, false);
             }
         }
+    }
+
+    void OnDestroy()
+    {
+        if (activeWebCam != null && activeWebCam.isPlaying)
+            activeWebCam.Stop();
     }
 }
